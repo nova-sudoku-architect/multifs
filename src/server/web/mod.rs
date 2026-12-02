@@ -354,16 +354,21 @@ async fn list_objects(
     // The folder's main video, for the in-browser player on the detail page.
     // Only a leaf folder (an actual video folder) qualifies; a container of
     // video folders has no single video to show.
+    // Prefer a browser-playable container (the remuxed .mp4) over the original
+    // .mkv, so the inline player wins whenever both exist in the folder.
     let folder_video_key: Option<String> = if folder_files > 0 && folder_subdirs == 0 {
-        files
-            .iter()
-            .find(|o| {
-                let k = o.key.to_ascii_lowercase();
-                [".mp4", ".webm", ".m4v", ".mov", ".mkv", ".avi", ".flv", ".wmv"]
-                    .iter()
-                    .any(|ext| k.ends_with(ext))
-            })
-            .map(|o| o.key.clone())
+        let pick = |exts: &[&str]| {
+            files
+                .iter()
+                .find(|o| {
+                    let k = o.key.to_ascii_lowercase();
+                    exts.iter().any(|ext| k.ends_with(ext))
+                })
+                .map(|o| o.key.clone())
+        };
+        pick(&[".mp4", ".webm", ".m4v", ".mov"]).or_else(|| {
+            pick(&[".mkv", ".avi", ".flv", ".wmv", ".ts"])
+        })
     } else {
         None
     };
