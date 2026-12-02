@@ -140,17 +140,33 @@ pub(crate) fn if_none_match_hits(header_value: &str, etag: &str) -> bool {
     })
 }
 
-/// Read the `votes` object out of a folder's summary document, if it is JSON.
-/// Returns `None` for missing / non-JSON / non-object summaries.
-async fn read_votes_block(
+/// Read a folder's summary document and report (votes, is_json_object).
+///
+/// `votes` is the existing `votes` block, or `None` when the summary has never
+/// been voted on. `is_json_object` says whether the document is a JSON object at
+/// all — that, and not the presence of votes, decides whether the UI may offer
+/// voting. A valid summary with no votes yet must still get buttons.
+async fn read_summary_state(
     state: &WebState,
     bucket: &str,
     summary_key: &str,
-) -> Option<serde_json::Value> {
-    let bytes = state.engine.get_object(bucket, summary_key).await.ok()?;
-    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let votes = doc.get("votes")?;
-    votes.is_object().then(|| votes.clone())
+) -> (Option<serde_json::Value>, bool) {
+    let bytes = match state.engine.get_object(bucket, summary_key).await {
+        Ok(b) => b,
+        Err(_) => return (None, false),
+    };
+    let doc: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return (None, false),
+    };
+    if !doc.is_object() {
+        return (None, false);
+    }
+    let votes = doc
+        .get("votes")
+        .filter(|v| v.is_object())
+        .cloned();
+    (votes, true)
 }
 
 async fn list_buckets(State(state): State<WebState>) -> Response {
@@ -289,8 +305,8 @@ async fn list_objects(
         })
         .collect();
     let files_json: Vec<serde_json::Value> = files
-        .into_iter()
-        .map(|o: &ObjectInfo| {
+        .iter()
+        .map(|o: &&ObjectInfo| {
             json!({
                 "key": o.key,
                 "size": o.size,
@@ -302,32 +318,64 @@ async fn list_objects(
 
     // The current folder's OWN metadata (cover/summary/gif), if any — the
     // UI renders a per-folder preview page from this.
-    let folder_meta = match prefix.as_deref() {
-        Some(p) if !p.is_empty() => {
-            let norm = if p.ends_with('/') { p.to_string() } else { format!("{}/", p) };
+    let folder_meta = {
+        let p = prefix.as_deref().unwrap_or("").trim();
+        let norm = if p.is_empty() {
+            String::new()
+        } else if p.ends_with('/') {
+            p.to_string()
+        } else {
+            format!("{}/", p)
+        };
+        if norm.is_empty() {
+            None
+        } else {
             state
                 .engine
                 .folder_meta_batch(&bucket, std::slice::from_ref(&norm))
                 .ok()
                 .and_then(|m| m.get(&norm).cloned())
         }
-        _ => None,
     };
     // When the summary is JSON it may carry a `votes` object; surface it so the
     // detail page can render tallies without a second request. Best-effort: a
     // missing or non-JSON summary simply yields `null`.
-    let folder_votes = match folder_meta.as_ref().and_then(|m| m.summary_key.as_deref()) {
-        Some(k) => read_votes_block(&state, &bucket, k).await,
-        None => None,
+    // Votes live in a sidecar at the folder root, so every folder can hold
+    // them — including the bucket root and folders with no summary at all.
+    let folder_norm = crate::storage::metadata::normalize_prefix(prefix.as_deref().unwrap_or(""));
+    let folder_votes = vote_routes::read_votes(&state, &bucket, &folder_norm).await;
+    // The folder object is always present (votes apply to any folder), even
+    // when no cover/summary/gif metadata has been recorded.
+    // Counts decide whether voting is offered: a folder that is itself a video
+    // (files, no sub-folders) gets buttons; a container of video folders does
+    // not, because a rating there would read as a rating of the collection.
+    let folder_files = files_json.len() as i64;
+    let folder_subdirs = prefixes_json.len() as i64;
+    // The folder's main video, for the in-browser player on the detail page.
+    // Only a leaf folder (an actual video folder) qualifies; a container of
+    // video folders has no single video to show.
+    let folder_video_key: Option<String> = if folder_files > 0 && folder_subdirs == 0 {
+        files
+            .iter()
+            .find(|o| {
+                let k = o.key.to_ascii_lowercase();
+                [".mp4", ".webm", ".m4v", ".mov", ".mkv", ".avi", ".flv", ".wmv"]
+                    .iter()
+                    .any(|ext| k.ends_with(ext))
+            })
+            .map(|o| o.key.clone())
+    } else {
+        None
     };
-    let folder_json = folder_meta.map(|m| {
-        json!({
-            "cover_key": m.cover_key,
-            "summary_key": m.summary_key,
-            "preview_gif_key": m.preview_gif_key,
-            "last_modified": m.last_modified,
-            "votes": folder_votes,
-        })
+    let folder_json = json!({
+        "cover_key": folder_meta.as_ref().and_then(|m| m.cover_key.clone()),
+        "summary_key": folder_meta.as_ref().and_then(|m| m.summary_key.clone()),
+        "preview_gif_key": folder_meta.as_ref().and_then(|m| m.preview_gif_key.clone()),
+        "video_key": folder_video_key,
+        "last_modified": folder_meta.as_ref().map(|m| m.last_modified).unwrap_or(0),
+        "votes": folder_votes,
+        "file_count": folder_files,
+        "subfolder_count": folder_subdirs,
     });
 
     json_response(json!({

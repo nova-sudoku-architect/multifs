@@ -122,6 +122,10 @@
   a.file-link { color: var(--accent2); }
   a.vlc-link { color: #f5a623; font-weight: 600; margin-left: 10px; text-decoration: none; white-space: nowrap; }
   a.vlc-link:hover { text-decoration: underline; }
+  button.play-link { background: none; border: 0; padding: 0; margin-left: 10px; color: var(--accent2); font: inherit; font-weight: 600; cursor: pointer; }
+  button.play-link:hover { text-decoration: underline; }
+  .folder-detail .fd-player video { max-width: 100%; max-height: 70vh; border-radius: 8px; border: 1px solid var(--border); background: #000; display: block; }
+  .folder-detail .fd-player .fd-note { margin-top: 6px; font-size: 12px; color: var(--muted); }
   .spinner { color: var(--muted); padding: 40px 0; text-align: center; }
   .icon-bucket { color: var(--folder); }
   .icon-folder { color: var(--folder); }
@@ -403,7 +407,7 @@ async function apiPost(url, body) {
 async function deleteObject(bucket, key) {
   if (!confirm('Delete this file permanently?\n\n' + key)) return;
   try {
-    await apiPost('/api/delete-object', { bucket, key });
+    await apiPost(api('/api/delete-object'), { bucket, key });
     await loadList(state.bucket, state.prefix);
   } catch (e) {
     alert('Delete failed: ' + e.message);
@@ -414,7 +418,7 @@ async function deletePrefix(bucket, prefix) {
   const name = prefix.replace(/\/$/, '').split('/').pop();
   if (!confirm('Delete folder "' + name + '" and everything inside it?\n\nThis cannot be undone.')) return;
   try {
-    const r = await apiPost('/api/delete-prefix', { bucket, prefix });
+    const r = await apiPost(api('/api/delete-prefix'), { bucket, prefix });
     if (r.errors && r.errors.length) alert('Deleted ' + r.deleted + ', errors: ' + r.errors.length + '\n' + r.errors.slice(0, 5).join('\n'));
     await loadList(state.bucket, state.prefix);
   } catch (e) {
@@ -427,7 +431,7 @@ async function deleteBucket(name) {
   if (typed === null) return;
   if (typed.trim() !== name) { alert('Name did not match — nothing deleted.'); return; }
   try {
-    await apiPost('/api/delete-bucket', { name, confirm: typed.trim() });
+    await apiPost(api('/api/delete-bucket'), { name, confirm: typed.trim() });
     await loadBuckets();
   } catch (e) {
     alert('Delete failed: ' + e.message);
@@ -443,7 +447,7 @@ async function renameObject(bucket, key) {
   if (!clean || clean.includes('/')) { alert('Enter a plain file name (no slashes).'); return; }
   if (clean === name) return;
   try {
-    await apiPost('/api/rename-object', { bucket, key, new_key: dir + clean });
+    await apiPost(api('/api/rename-object'), { bucket, key, new_key: dir + clean });
     await loadList(state.bucket, state.prefix);
   } catch (e) { alert('Rename failed: ' + e.message); }
 }
@@ -459,7 +463,7 @@ async function moveObject(bucket, key) {
   if (!dstKey) { alert('Destination path is empty.'); return; }
   if (dstBucket === bucket && dstKey === key) return;
   try {
-    await apiPost('/api/move-object', { bucket, key, dst_bucket: dstBucket, dst_key: dstKey });
+    await apiPost(api('/api/move-object'), { bucket, key, dst_bucket: dstBucket, dst_key: dstKey });
     await loadList(state.bucket, state.prefix);
   } catch (e) { alert('Move failed: ' + e.message); }
 }
@@ -474,11 +478,33 @@ async function renamePrefix(bucket, prefix) {
   if (!clean || clean.includes('/')) { alert('Enter a plain folder name (no slashes).'); return; }
   if (clean === name) return;
   try {
-    const r = await apiPost('/api/rename-prefix', { bucket, prefix: trimmed, new_name: clean });
+    const r = await apiPost(api('/api/rename-prefix'), { bucket, prefix: trimmed, new_name: clean });
     await loadList(state.bucket, state.prefix);
     return r;
   } catch (e) { alert('Rename failed: ' + e.message); }
 }
+
+// The app may be mounted at a path prefix (e.g. Tailscale Serve exposes it at
+// /multifs/). Absolute "/api/..." URLs would then hit whatever else lives at the
+// origin root, so derive the prefix from the current URL and stamp it into every
+// `<base>`-style link via API_BASE.
+const API_BASE = (function () {
+  const p = window.location.pathname;
+  // Mount path = everything up to and including the last '/'.
+  //   "/multifs/"  -> "/multifs/"   (served with slash)
+  //   "/multifs"   -> "/multifs/"   (served WITHOUT a slash — no redirect, so
+  //                                  stripping the last segment wrongly yields
+  //                                  "/" and every API call hits the origin root)
+  //   "/"          -> "/"
+  if (p.endsWith('/')) return p;
+  const lastSlash = p.lastIndexOf('/');
+  if (lastSlash === -1) return '/';
+  const tail = p.slice(lastSlash + 1);
+  // A trailing segment with a dot looks like a filename (index.html); otherwise
+  // it is a mount point and must be kept.
+  return tail.includes('.') ? p.slice(0, lastSlash + 1) : p + '/';
+})();
+function api(path) { return API_BASE + path.replace(/^\//, ''); }
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({
@@ -517,6 +543,43 @@ function isVideo(key) {
   return /\.(mkv|mp4|avi|mov|webm|m4v|ts|m3u8|flv|wmv)$/i.test(key);
 }
 
+function isPlayableVideo(key) {
+  return /\.(mp4|webm|m4v|mov)$/i.test(key);
+}
+
+// MIME type for a browser-playable video, or null when it can't be played
+// inline (mkv/avi/flv/wmv/ts need VLC or transcoding).
+function playableVideoType(key) {
+  const ext = (key.split('.').pop() || '').toLowerCase();
+  if (ext === 'mp4' || ext === 'm4v') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mov') return 'video/quicktime';
+  return null;
+}
+
+// Play a specific file inline: switch to preview mode so the player slot is
+// rendered, then swap the video source. Avoids a separate modal.
+function playVideo(bucket, key) {
+  // setMode re-renders the current folder in preview mode, which renders the
+  // player slot (empty when the folder has no recording).
+  if (state.mode !== 'preview') setMode('preview');
+  const v = document.getElementById('fdVideo');
+  if (!v) return;
+  const durl = api('/api/download?') + new URLSearchParams({ bucket, key });
+  v.src = durl;
+  v.play().catch(() => {});
+  v.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+// The folder's main video, from its summary JSON (keys vary by pipeline) or
+// from its recorded preview/cover keys as a last resort.
+function folderVideoKey(folder) {
+  if (!folder) return null;
+  const cands = [folder.video_key, folder.source_key, folder.original_key, folder.file_key];
+  for (const k of cands) if (typeof k === 'string' && isVideo(k)) return k;
+  return null;
+}
+
 function isIOS() {
   return /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
 }
@@ -525,7 +588,7 @@ function isIOS() {
 //   iOS     -> vlc-x-callback://x-callback-url/stream?url=<encoded abs URL>
 //   Windows -> vlc://<absolute download URL>
 function vlcStreamUrl(bucket, key) {
-  const abs = window.location.origin + '/api/download?' + new URLSearchParams({ bucket, key });
+  const abs = window.location.origin + api('/api/download?') + new URLSearchParams({ bucket, key });
   if (isIOS()) {
     return 'vlc-x-callback://x-callback-url/stream?url=' + encodeURIComponent(abs);
   }
@@ -609,7 +672,7 @@ async function resolveSiblings() {
   try {
     // Lightweight: the parent's immediate child folders only — NOT the full
     // parent listing (which would repeat the whole heavy /api/list call).
-    const data = await jfetch('/api/siblings?' + q.toString());
+    const data = await jfetch(api('/api/siblings?' + q.toString()));
     const folders = (data.prefixes || []);
     siblings.list = folders
       .slice()
@@ -716,7 +779,7 @@ async function loadBuckets() {
   siblings.list = []; siblings.index = -1;
   main.innerHTML = '<div class="spinner">Loading buckets…</div>';
   try {
-    const data = await jfetch('/api/buckets');
+    const data = await jfetch(api('/api/buckets'));
     state.writeEnabled = !!data.write_enabled;
     syncModeTag();
     const buckets = data.buckets || [];
@@ -756,7 +819,7 @@ function folderRowHtml(bucket, f, showThumb) {
   // recorded + present); otherwise keep the standard folder icon.
   let ico;
   if (showThumb && f && f.cover_key) {
-    const purl = '/api/thumb?' + new URLSearchParams({ bucket, key: f.cover_key, size: '128x80' });
+    const purl = api('/api/thumb?') + new URLSearchParams({ bucket, key: f.cover_key, size: '128x80' });
     ico = `<img class="fthumb lazy" data-src="${esc(purl)}" alt="">`;
   } else {
     ico = '<span class="ico icon-folder">📁</span>';
@@ -790,13 +853,16 @@ function symlinkBadge(f) {
 
 function fileRowHtml(bucket, f, showPreviewCol) {
   const name = f.key.split('/').pop();
-  const durl = '/api/download?' + new URLSearchParams({ bucket, key: f.key });
+  const durl = api('/api/download?') + new URLSearchParams({ bucket, key: f.key });
   const ico = isImage(f.key) ? '<span class="ico icon-img">🖼</span>' : '<span class="ico icon-file">📄</span>';
   const ctype = f.content_type || '';
   // Always offer a VLC stream link next to video downloads (all devices).
   let vlc = '';
   if (isVideo(f.key)) {
-    vlc = `<a class="vlc-link" href="${esc(vlcStreamUrl(bucket, f.key))}" title="Open in VLC">▶ VLC</a>`;
+    const pl = playableVideoType(f.key)
+      ? `<button class="play-link" data-play-bucket="${esc(bucket)}" data-play-key="${esc(f.key)}" title="Play in the preview player">▶ Play</button>`
+      : '';
+    vlc = pl + ` <a class="vlc-link" href="${esc(vlcStreamUrl(bucket, f.key))}" title="Open in VLC">▶ VLC</a>`;
   }
   const del = state.write
     ? `<td class="actions">
@@ -832,7 +898,7 @@ function renderNamesMode(bucket, folders, files) {
   }
   for (const f of sortRows(files, 'file')) {
     const name = f.key.split('/').pop();
-    const durl = '/api/download?' + new URLSearchParams({ bucket, key: f.key });
+    const durl = api('/api/download?') + new URLSearchParams({ bucket, key: f.key });
     html += `<div class="name-item file"><a class="file-link" href="${esc(durl)}">${esc(name)}</a></div>`;
   }
   html += '</div>';
@@ -851,7 +917,7 @@ function renderPreviewMode(bucket, folders, files) {
     html += '<div class="gallery">';
     for (const f of images) {
       const name = f.key.split('/').pop();
-      const durl = '/api/download?' + new URLSearchParams({ bucket, key: f.key });
+      const durl = api('/api/download?') + new URLSearchParams({ bucket, key: f.key });
       const gdel = state.write
         ? `<button class="danger tile-del" data-del-key="${esc(f.key)}" title="Delete this file">Delete</button>`
         : '';
@@ -870,7 +936,7 @@ function renderPreviewMode(bucket, folders, files) {
     for (const f of withPreview) {
       const prefix = f.prefix;
       const name = prefix.replace(/\/$/, '').split('/').pop();
-      const purl = '/api/thumb?' + new URLSearchParams({ bucket, key: f.cover_key, size: '320x200' });
+      const purl = api('/api/thumb?') + new URLSearchParams({ bucket, key: f.cover_key, size: '320x200' });
       const cdel = state.write
         ? `<button class="danger tile-del" data-del-prefix="${esc(prefix)}" title="Delete this folder and everything in it">Delete</button>`
         : '';
@@ -904,16 +970,35 @@ function renderFolderDetail(bucket, folder) {
     html += `<div class="fd-meta">Last modified: ${esc(fmtMtime(folder.last_modified))}</div>`;
   }
   if (folder.cover_key) {
-    const u = '/api/thumb?' + new URLSearchParams({ bucket, key: folder.cover_key, size: '640x400' });
+    const u = api('/api/thumb?') + new URLSearchParams({ bucket, key: folder.cover_key, size: '640x400' });
     html += `<div><div class="fd-head">Cover</div><div class="fd-cover"><img src="${esc(u)}" alt="cover"></div></div>`;
   }
+  // In-browser player for the folder's video. Prefers the summary's video key;
+  // playback needs a container the browser can decode (mp4/webm — not mkv).
+  const vkey = folderVideoKey(folder);
+  if (vkey) {
+    const u = api('/api/download?') + new URLSearchParams({ bucket, key: vkey });
+    const ptype = playableVideoType(vkey);
+    if (ptype) {
+      html += `<div><div class="fd-head">Video</div><div class="fd-player"><video id="fdVideo" controls preload="metadata" playsinline src="${esc(u)}"></video></div></div>`;
+    } else {
+      const vl = esc(vlcStreamUrl(bucket, vkey));
+      html += `<div><div class="fd-head">Video</div><div class="fd-player"><div class="fd-note">Browsers can't play this container (${esc(vkey.split('.').pop())}). <a class="vlc-link" href="${vl}">▶ Open in VLC</a></div></div></div>`;
+    }
+  }
   if (folder.preview_gif_key) {
-    const u = '/api/download?' + new URLSearchParams({ bucket, key: folder.preview_gif_key });
+    const u = api('/api/download?') + new URLSearchParams({ bucket, key: folder.preview_gif_key });
     html += `<div><div class="fd-head">Preview</div><div class="fd-gif"><img src="${esc(u)}" alt="preview"></div></div>`;
   }
   if (folder.summary_key) {
     html += `<div><div class="fd-head">Summary</div><div class="fd-summary" id="fdSummary">Loading…</div></div>`;
-    // Votes only make sense for JSON summaries (that's where they're stored).
+  }
+  // Voting is offered only for a folder that IS a video, not for a container
+  // holding many video folders — buttons on a shelf of folders would suggest
+  // you were rating the whole collection. A folder counts as votable when it
+  // holds at least one file and no sub-folders. Storage itself is the folder's
+  // own `_votes.json` sidecar, so no summary document is required.
+  if (isVotableFolder(folder)) {
     html += renderVoteBar(folder);
   }
   html += '</div>';
@@ -921,6 +1006,18 @@ function renderFolderDetail(bucket, folder) {
 }
 
 // --- like / dislike ---
+// A folder is votable when it is a leaf holding files — i.e. an actual video
+// folder — rather than a container that only groups other video folders.
+function isVotableFolder(folder) {
+  if (!folder) return false;
+  const files = typeof folder.file_count === 'number' ? folder.file_count : null;
+  const kids = typeof folder.subfolder_count === 'number'
+    ? folder.subfolder_count
+    : (typeof folder.child_count === 'number' ? folder.child_count : null);
+  if (files === null || kids === null) return false;
+  return files > 0 && kids === 0;
+}
+
 // Counts come from the summary.json's `votes` object, which the server updates
 // on each click. Rendering is deliberately plain: two buttons with totals and
 // the most recent timestamp, so the numbers are readable at a glance.
@@ -960,7 +1057,7 @@ async function castVote(bucket, prefix, kind) {
   const bar = document.getElementById('voteBar');
   if (bar) bar.classList.add('voting');
   try {
-    const r = await apiPost('/api/vote', { bucket, prefix, vote: kind });
+    const r = await apiPost(api('/api/vote'), { bucket, prefix, vote: kind });
     const lc = document.getElementById('likeCount');
     const dc = document.getElementById('dislikeCount');
     const meta = document.getElementById('voteMeta');
@@ -992,7 +1089,7 @@ function bindVoteButtons(bucket, prefix) {
 function loadSummaryText(bucket, folder) {
   if (!folder || !folder.summary_key) return;
   const isJson = /\.json$/i.test(folder.summary_key);
-  const u = '/api/download?' + new URLSearchParams({ bucket, key: folder.summary_key });
+  const u = api('/api/download?') + new URLSearchParams({ bucket, key: folder.summary_key });
   fetch(u)
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
     .then(text => {
@@ -1343,7 +1440,7 @@ let _writeCapability = null;
 async function ensureWriteCapability() {
   if (_writeCapability !== null) return _writeCapability;
   try {
-    const r = await jfetch('/api/buckets');
+    const r = await jfetch(api('/api/buckets'));
     _writeCapability = !!r.write_enabled;
   } catch (_) {
     _writeCapability = false;
@@ -1361,7 +1458,7 @@ async function loadList(bucket, prefix) {
     await ensureWriteCapability();
     const q = new URLSearchParams({ bucket });
     if (prefix) q.set('prefix', prefix);
-    const data = await jfetch('/api/list?' + q.toString());
+    const data = await jfetch(api('/api/list?' + q.toString()));
     const folders = data.prefixes || [];
     const files = data.files || [];
 
@@ -1387,9 +1484,8 @@ async function loadList(bucket, prefix) {
     main.innerHTML = html;
     if (state.mode === 'preview') {
       loadSummaryText(bucket, data.folder);
-      if (data.folder && data.folder.summary_key) {
-        bindVoteButtons(bucket, state.prefix || '');
-      }
+      // Preview mode is the only surface with voting controls.
+      bindVoteButtons(bucket, state.prefix || '');
     }
     hydrateLazyImages();
     main.querySelectorAll('th[data-sort]').forEach(th => {
@@ -1403,6 +1499,9 @@ async function loadList(bucket, prefix) {
     });
     main.querySelectorAll('.name-item[data-prefix]').forEach(el => {
       el.onclick = () => navigate(bucket, el.dataset.prefix);
+    });
+    main.querySelectorAll('button[data-play-key]').forEach(btn => {
+      btn.onclick = (ev) => { ev.stopPropagation(); playVideo(btn.dataset.playBucket, btn.dataset.playKey); };
     });
     main.querySelectorAll('button[data-del-key]').forEach(btn => {
       btn.onclick = (ev) => { ev.stopPropagation(); deleteObject(bucket, btn.dataset.delKey); };
