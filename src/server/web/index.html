@@ -62,6 +62,25 @@
   .table th.sortable.active { color: var(--accent2); }
   .table td { padding: 9px 10px; border-bottom: 1px solid var(--border); }
   .table td.actions { text-align: right; white-space: nowrap; }
+  .vote-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  .vote-bar .fd-head { width: 100%; }
+  .vote-btn {
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+    padding: 7px 16px; font-size: 14px; border-radius: 8px;
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+  }
+  .vote-btn:hover { border-color: var(--accent2); background: var(--panel); }
+  .vote-btn.like:hover { border-color: #4caf7d; }
+  .vote-btn.dislike:hover { border-color: #ff6b6b; }
+  .vote-btn .vote-count {
+    font-weight: 600; min-width: 22px; text-align: center;
+    background: var(--bg); border-radius: 5px; padding: 1px 7px; font-size: 12px;
+  }
+  .vote-btn.like .vote-count { color: #6ee7a7; }
+  .vote-btn.dislike .vote-count { color: #ff8f8f; }
+  .vote-meta { color: var(--muted); font-size: 12px; }
+  .vote-bar.voting { opacity: .6; pointer-events: none; }
+  .vote-bar.voted .vote-btn { border-color: var(--accent); }
   .table td.actions button {
     background: transparent; color: var(--muted); border: 1px solid var(--border);
     border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; margin-left: 4px;
@@ -894,9 +913,79 @@ function renderFolderDetail(bucket, folder) {
   }
   if (folder.summary_key) {
     html += `<div><div class="fd-head">Summary</div><div class="fd-summary" id="fdSummary">Loading…</div></div>`;
+    // Votes only make sense for JSON summaries (that's where they're stored).
+    html += renderVoteBar(folder);
   }
   html += '</div>';
   return html;
+}
+
+// --- like / dislike ---
+// Counts come from the summary.json's `votes` object, which the server updates
+// on each click. Rendering is deliberately plain: two buttons with totals and
+// the most recent timestamp, so the numbers are readable at a glance.
+function renderVoteBar(folder) {
+  const votes = (folder && folder.votes) || null;
+  const like = (votes && votes.like && votes.like.count) || 0;
+  const dislike = (votes && votes.dislike && votes.dislike.count) || 0;
+  const last = lastVoteTime(votes);
+  return `<div class="vote-bar" id="voteBar">
+    <div class="fd-head">Rating</div>
+    <button class="vote-btn like" data-vote="like">
+      <span class="vote-ico">👍</span><span class="vote-label">Like</span>
+      <span class="vote-count" id="likeCount">${like}</span>
+    </button>
+    <button class="vote-btn dislike" data-vote="dislike">
+      <span class="vote-ico">👎</span><span class="vote-label">Dislike</span>
+      <span class="vote-count" id="dislikeCount">${dislike}</span>
+    </button>
+    <span class="vote-meta" id="voteMeta">${last ? 'Last vote ' + esc(last) : 'No votes yet'}</span>
+  </div>`;
+}
+
+function lastVoteTime(votes) {
+  if (!votes) return '';
+  let best = '';
+  for (const kind of ['like', 'dislike']) {
+    const ev = votes[kind] && votes[kind].events;
+    if (Array.isArray(ev) && ev.length) {
+      const t = ev[ev.length - 1];
+      if (t > best) best = t;
+    }
+  }
+  return best;
+}
+
+async function castVote(bucket, prefix, kind) {
+  const bar = document.getElementById('voteBar');
+  if (bar) bar.classList.add('voting');
+  try {
+    const r = await apiPost('/api/vote', { bucket, prefix, vote: kind });
+    const lc = document.getElementById('likeCount');
+    const dc = document.getElementById('dislikeCount');
+    const meta = document.getElementById('voteMeta');
+    if (lc) lc.textContent = r.likes;
+    if (dc) dc.textContent = r.dislikes;
+    if (meta) meta.textContent = 'Last vote ' + r.at;
+    // Brief acknowledgement so the click feels like it registered.
+    if (bar) {
+      bar.classList.add('voted');
+      setTimeout(() => bar.classList.remove('voted'), 600);
+    }
+  } catch (e) {
+    alert('Could not record vote: ' + e.message);
+  } finally {
+    if (bar) bar.classList.remove('voting');
+  }
+}
+
+function bindVoteButtons(bucket, prefix) {
+  document.querySelectorAll('#voteBar button[data-vote]').forEach(btn => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      castVote(bucket, prefix, btn.dataset.vote);
+    };
+  });
 }
 
 // Fetch and display the folder's summary: JSON → structured card, else Markdown → HTML.
@@ -1296,7 +1385,12 @@ async function loadList(bucket, prefix) {
     if (data.truncated) html += '<div class="note">⚠ Listing truncated (very large folder).</div>';
     html += '<div class="note">' + (state.write ? 'Write mode ON — deletes are permanent.' : 'Read-only — downloads only.') + ' Range requests supported for streaming.</div>';
     main.innerHTML = html;
-    if (state.mode === 'preview') loadSummaryText(bucket, data.folder);
+    if (state.mode === 'preview') {
+      loadSummaryText(bucket, data.folder);
+      if (data.folder && data.folder.summary_key) {
+        bindVoteButtons(bucket, state.prefix || '');
+      }
+    }
     hydrateLazyImages();
     main.querySelectorAll('th[data-sort]').forEach(th => {
       th.onclick = () => setSort(th.dataset.sort);

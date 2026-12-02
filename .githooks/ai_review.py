@@ -425,8 +425,16 @@ def load_api_key():
     for name in API_KEYS:
         if os.environ.get(name):
             return name, os.environ[name]
-    envp = os.path.expanduser("~/.openclaw/.env")
-    if os.path.exists(envp):
+    # Search order: process env, then the agent-private store (scoped to this
+    # agent so the key is not shared with other agents on the box), then the
+    # global ~/.openclaw/.env for backwards compatibility.
+    candidates = [
+        os.path.expanduser("~/.openclaw/agents/multifs/agent/.env"),
+        os.path.expanduser("~/.openclaw/.env"),
+    ]
+    for envp in candidates:
+        if not os.path.exists(envp):
+            continue
         try:
             with open(envp, encoding="utf-8") as f:
                 for line in f:

@@ -24,9 +24,11 @@ use crate::storage::engine::{ObjectInfo, StorageEngine};
 mod delete_routes;
 mod prefix_move_routes;
 mod rename_routes;
+mod vote_routes;
 use delete_routes::{delete_bucket_handler, delete_object_handler, delete_prefix_handler};
 use prefix_move_routes::{move_prefix_handler, rename_prefix_handler};
 use rename_routes::{move_object_handler, rename_object_handler};
+use vote_routes::vote_handler;
 
 /// Embedded single-file UI (vanilla HTML+JS, no build step).
 const INDEX_HTML: &str = include_str!("index.html");
@@ -57,6 +59,9 @@ pub fn build_router(engine: Arc<StorageEngine>, write_enabled: bool) -> Router {
         .route("/api/move-object", post(move_object_handler))
         .route("/api/rename-prefix", post(rename_prefix_handler))
         .route("/api/move-prefix", post(move_prefix_handler))
+        // Voting is allowed in read-only mode too: it appends to the folder's
+        // summary document rather than mutating the user's media.
+        .route("/api/vote", post(vote_handler))
         .with_state(state)
 }
 
@@ -133,6 +138,19 @@ pub(crate) fn if_none_match_hits(header_value: &str, etag: &str) -> bool {
         let t = t.trim();
         t.strip_prefix("W/").unwrap_or(t) == etag
     })
+}
+
+/// Read the `votes` object out of a folder's summary document, if it is JSON.
+/// Returns `None` for missing / non-JSON / non-object summaries.
+async fn read_votes_block(
+    state: &WebState,
+    bucket: &str,
+    summary_key: &str,
+) -> Option<serde_json::Value> {
+    let bytes = state.engine.get_object(bucket, summary_key).await.ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let votes = doc.get("votes")?;
+    votes.is_object().then(|| votes.clone())
 }
 
 async fn list_buckets(State(state): State<WebState>) -> Response {
@@ -284,7 +302,7 @@ async fn list_objects(
 
     // The current folder's OWN metadata (cover/summary/gif), if any — the
     // UI renders a per-folder preview page from this.
-    let folder_json = match prefix.as_deref() {
+    let folder_meta = match prefix.as_deref() {
         Some(p) if !p.is_empty() => {
             let norm = if p.ends_with('/') { p.to_string() } else { format!("{}/", p) };
             state
@@ -292,17 +310,25 @@ async fn list_objects(
                 .folder_meta_batch(&bucket, std::slice::from_ref(&norm))
                 .ok()
                 .and_then(|m| m.get(&norm).cloned())
-                .map(|m| {
-                    json!({
-                        "cover_key": m.cover_key,
-                        "summary_key": m.summary_key,
-                        "preview_gif_key": m.preview_gif_key,
-                        "last_modified": m.last_modified,
-                    })
-                })
         }
         _ => None,
     };
+    // When the summary is JSON it may carry a `votes` object; surface it so the
+    // detail page can render tallies without a second request. Best-effort: a
+    // missing or non-JSON summary simply yields `null`.
+    let folder_votes = match folder_meta.as_ref().and_then(|m| m.summary_key.as_deref()) {
+        Some(k) => read_votes_block(&state, &bucket, k).await,
+        None => None,
+    };
+    let folder_json = folder_meta.map(|m| {
+        json!({
+            "cover_key": m.cover_key,
+            "summary_key": m.summary_key,
+            "preview_gif_key": m.preview_gif_key,
+            "last_modified": m.last_modified,
+            "votes": folder_votes,
+        })
+    });
 
     json_response(json!({
         "bucket": bucket,
