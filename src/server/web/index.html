@@ -124,7 +124,11 @@
   a.vlc-link:hover { text-decoration: underline; }
   button.play-link { background: none; border: 0; padding: 0; margin-left: 10px; color: var(--accent2); font: inherit; font-weight: 600; cursor: pointer; }
   button.play-link:hover { text-decoration: underline; }
-  .folder-detail .fd-player video { max-width: 100%; max-height: 70vh; border-radius: 8px; border: 1px solid var(--border); background: #000; display: block; }
+  /* The player box keeps the video's own rectangle: the <video> is sized to
+   * its intrinsic aspect and centred, so subtitle cues anchor to the picture
+   * rather than to a stretched element wider than the video. */
+  .folder-detail .fd-player { width: 100%; display: flex; justify-content: center; }
+  .folder-detail .fd-player video { max-width: 100%; max-height: 70vh; width: auto; height: auto; aspect-ratio: auto; border-radius: 8px; border: 1px solid var(--border); background: #000; display: block; object-fit: contain; }
 
   .folder-detail .fd-player .fd-note { margin-top: 6px; font-size: 12px; color: var(--muted); }
   .spinner { color: var(--muted); padding: 40px 0; text-align: center; }
